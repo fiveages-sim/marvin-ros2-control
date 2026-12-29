@@ -49,57 +49,108 @@ namespace marvin_ros2_control
         RCLCPP_INFO(logger_, "Changingtek Gripper - pos: %.3f->%d, vel_norm: %.3f->%u, trq_norm: %.3f->%d",
                    normalized_pos, position, normalized_velocity, vel_value, normalized_torque, modbus_torque);
         
-        // Prepare values
         uint16_t trq_value = static_cast<uint16_t>(modbus_torque & 0xFFFF);
-        uint16_t pos_low = 0x0000;
-        uint16_t pos_high = static_cast<uint16_t>(position & 0xFFFF);
-        
-        std::vector<uint16_t> position_values = {pos_low, pos_high};
-        bool result = true;
-        
-        // Write position (two registers) - use Config constants
-        result = writeMultipleRegisters(Config::SLAVE_ID, Config::POS_REG_ADDR, position_values,
-                                       Config::WRITE_FUNCTION) && result;
-            
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        target_position_reg_ = static_cast<uint16_t>(position & 0xFFFF);
+        target_velocity_reg_ = vel_value;
+        target_torque_reg_ = trq_value;
+
+        pending_position_write_ = true;
         if (!acceleration_set_)
         {
-            result = writeSingleRegister(Config::SLAVE_ID, Config::ACCELERATION_REG, Config::DEFAULT_ACCELERATION,
-                                        Config::WRITE_SINGLE_FUNCTION) && result;
-            acceleration_set_ = true;
+            pending_accel_write_ = true;
         }
         if (!deceleration_set_)
         {
-            result = writeSingleRegister(Config::SLAVE_ID, Config::DECELERATION_REG, Config::DEFAULT_DECELERATION,
-                                        Config::WRITE_SINGLE_FUNCTION) && result;
-            deceleration_set_ = true;
+            pending_decel_write_ = true;
         }
         if (vel_value != cached_velocity_reg_)
         {
-            result = writeSingleRegister(Config::SLAVE_ID, Config::VELOCITY_REG, vel_value,
-                                        Config::WRITE_SINGLE_FUNCTION) && result;
-            cached_velocity_reg_ = vel_value;
+            pending_velocity_write_ = true;
         }
         if (trq_value != cached_torque_reg_)
         {
-            result = writeSingleRegister(Config::SLAVE_ID, Config::TORQUE_REG, trq_value,
-                                        Config::WRITE_SINGLE_FUNCTION) && result;
-            cached_torque_reg_ = trq_value;
+            pending_torque_write_ = true;
         }
-        // Trigger movement
-        result = writeSingleRegister(Config::SLAVE_ID, Config::TRIGGER_REG_ADDR, Config::TRIGGER_VALUE,
-                                    Config::WRITE_SINGLE_FUNCTION) && result;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        
-        return result;
+        pending_trigger_write_ = true;
+
+        return advanceCommCycle();
+    }
+
+    template<typename Config>
+    bool ChangingtekGripper<Config>::advanceCommCycle()
+    {
+        if (pending_position_write_)
+        {
+            const std::vector<uint16_t> position_values = {0x0000, target_position_reg_};
+            const bool ok = writeMultipleRegisters(Config::SLAVE_ID, Config::POS_REG_ADDR, position_values,
+                                                   Config::WRITE_FUNCTION);
+            if (ok)
+            {
+                pending_position_write_ = false;
+            }
+            return ok;
+        }
+        if (pending_accel_write_)
+        {
+            const bool ok = sendWriteSingleRegisterAsync(Config::SLAVE_ID, Config::ACCELERATION_REG,
+                                                         Config::DEFAULT_ACCELERATION, Config::WRITE_SINGLE_FUNCTION);
+            if (ok)
+            {
+                pending_accel_write_ = false;
+                acceleration_set_ = true;
+            }
+            return ok;
+        }
+        if (pending_decel_write_)
+        {
+            const bool ok = sendWriteSingleRegisterAsync(Config::SLAVE_ID, Config::DECELERATION_REG,
+                                                         Config::DEFAULT_DECELERATION, Config::WRITE_SINGLE_FUNCTION);
+            if (ok)
+            {
+                pending_decel_write_ = false;
+                deceleration_set_ = true;
+            }
+            return ok;
+        }
+        if (pending_velocity_write_)
+        {
+            const bool ok = sendWriteSingleRegisterAsync(Config::SLAVE_ID, Config::VELOCITY_REG,
+                                                         target_velocity_reg_, Config::WRITE_SINGLE_FUNCTION);
+            if (ok)
+            {
+                pending_velocity_write_ = false;
+                cached_velocity_reg_ = target_velocity_reg_;
+            }
+            return ok;
+        }
+        if (pending_torque_write_)
+        {
+            const bool ok = sendWriteSingleRegisterAsync(Config::SLAVE_ID, Config::TORQUE_REG,
+                                                         target_torque_reg_, Config::WRITE_SINGLE_FUNCTION);
+            if (ok)
+            {
+                pending_torque_write_ = false;
+                cached_torque_reg_ = target_torque_reg_;
+            }
+            return ok;
+        }
+        if (pending_trigger_write_)
+        {
+            const bool ok = sendWriteSingleRegisterAsync(Config::SLAVE_ID, Config::TRIGGER_REG_ADDR,
+                                                         Config::TRIGGER_VALUE, Config::WRITE_SINGLE_FUNCTION);
+            if (ok)
+            {
+                pending_trigger_write_ = false;
+            }
+            return ok;
+        }
+        return sendReadRequestAsync(Config::SLAVE_ID, Config::FEEDBACK_REG_ADDR, 2, Config::READ_FUNCTION);
     }
 
     template<typename Config>
     bool ChangingtekGripper<Config>::getStatus()
     {
-        // Only send read request, don't wait for response
-        // The actual status will be updated by recv_thread_func when response arrives
-        return sendReadRequestAsync(Config::SLAVE_ID, Config::FEEDBACK_REG_ADDR, 2, Config::READ_FUNCTION);
+        return advanceCommCycle();
     }
 
     template<typename Config>
@@ -160,6 +211,8 @@ namespace marvin_ros2_control
             modbus_pos, Config::MAX_POSITION_MM);
         velocity = 0;
         torque = 0;
+        cached_position_ = position;
+        status_valid_ = true;
         RCLCPP_DEBUG(logger_, "Changingtek processReadResponse: regs [0x%04X 0x%04X] -> modbus_pos=%u -> normalized=%.4f",
                      registers[0], registers[1], modbus_pos, position);
         return true;
@@ -168,10 +221,7 @@ namespace marvin_ros2_control
     template<typename Config>
     void ChangingtekGripper<Config>::deinitialize()
     {
-        acceleration_set_ = false;
-        deceleration_set_ = false;
-        cached_velocity_reg_ = 0xFFFF;
-        cached_torque_reg_ = 0xFFFF;
+        resetState();
         RCLCPP_INFO(logger_, "Changingtek Gripper deinitialized");
     }
 
@@ -182,5 +232,12 @@ namespace marvin_ros2_control
         deceleration_set_ = false;
         cached_velocity_reg_ = 0xFFFF;
         cached_torque_reg_ = 0xFFFF;
+        pending_position_write_ = false;
+        pending_accel_write_ = false;
+        pending_decel_write_ = false;
+        pending_velocity_write_ = false;
+        pending_torque_write_ = false;
+        pending_trigger_write_ = false;
+        status_valid_ = false;
     }
 } // namespace marvin_ros2_control
