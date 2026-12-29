@@ -3337,7 +3337,7 @@ void MarvinHardware::applyRobotConfiguration(int mode, int drag_mode, int cart_t
 
     bool MarvinHardware::isModbusWriteAck(const unsigned char* data_buf, size_t size)
     {
-        return size == 8 && data_buf[1] == 0x10;
+        return size == 8 && (data_buf[1] == 0x10 || data_buf[1] == 0x06);
     }
 
     void MarvinHardware::applyGripperWriteAckFromInFlight(size_t tool_idx)

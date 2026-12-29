@@ -30,11 +30,21 @@ namespace marvin_ros2_control
         void resetState() override;
 
     private:
+        bool advanceCommCycle();
         bool acceleration_set_;
         bool deceleration_set_;
         /** Last values written to VELOCITY_REG / TORQUE_REG; 0xFFFF = not yet written. */
         uint16_t cached_velocity_reg_ = 0xFFFF;
         uint16_t cached_torque_reg_ = 0xFFFF;
+        bool pending_position_write_ = false;
+        bool pending_accel_write_ = false;
+        bool pending_decel_write_ = false;
+        bool pending_velocity_write_ = false;
+        bool pending_torque_write_ = false;
+        bool pending_trigger_write_ = false;
+        uint16_t target_position_reg_ = 0;
+        uint16_t target_velocity_reg_ = 0;
+        uint16_t target_torque_reg_ = 0;
     };
 
     // Type aliases for specific variants
