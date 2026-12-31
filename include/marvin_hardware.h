@@ -196,6 +196,10 @@ private:
 
         // Connection status
         bool hardware_connected_;
+        // Version parameters (read-only string params exposed on node_)
+        std::string sdk_version_{"unknown"};
+        std::string controller_version_{"unknown"};
+        std::atomic<std::thread::id> version_param_writer_thread_{};
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
         std::vector<std::string> joint_names_;
 
@@ -248,6 +252,8 @@ private:
                                     const std::vector<double>& cart_k_gains,
                                     const std::vector<double>& cart_d_gains);
         void declare_node_parameters();
+        void declareVersionParameters();
+        void publishVersionParameter(const std::string& name, const std::string& value);
         void syncToolDynamicsFromNodeParams();
         void applyAllToolDynamics(const std::unordered_map<std::string, double>* pending = nullptr);
         /** 0=left, 1=right tool slot; same rule as position-control joint mapping. */

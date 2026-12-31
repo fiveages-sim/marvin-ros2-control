@@ -98,8 +98,12 @@ marvin_ros2_control/
 | `left_brake_release` / `right_brake_release` | 抱闸/松闸（仅 `POWER_OFF`） |
 | `left_tool_torque` / `left_tool_velocity` | 左末端归一化力矩/速度 |
 | `right_tool_torque` / `right_tool_velocity` | 右末端 |
+| `sdk_version`（只读，`string`） | 本地编译链接的 Marvin 控制 SDK 版本号，`on_init()` 阶段写入；拒绝外部 `ros2 param set` |
+| `controller_version`（只读，`string`） | 控制柜运行版本号，首次激活连接控制柜成功后更新；未连接、读取失败或断连后为 `"unknown"`；拒绝外部 `ros2 param set` |
 
 ```bash
+ros2 param get /<hardware_node> sdk_version
+ros2 param get /<hardware_node> controller_version
 ros2 param set /<hardware_node> ctrl_mode JOINT_IMPEDANCE
 ros2 param set /<hardware_node> joint_k_gains "[2.0, 2.0, 2.0, 1.6, 1.0, 1.0, 1.0]"
 ros2 param set /<hardware_node> left_tool_torque 0.8

@@ -303,7 +303,70 @@ namespace marvin_ros2_control
         ensure_param("ft_warmup_timeout_ms", kwr75_defaults.warmup_timeout_ms, hw_find("ft_warmup_timeout_ms"),
                      [](const std::string& s, int def) { try { return std::stoi(s); } catch (...) { return def; } });
     }
-    
+
+    static bool isVersionParamName(const std::string& name)
+    {
+        return name == "sdk_version" || name == "controller_version";
+    }
+
+    void MarvinHardware::publishVersionParameter(const std::string& name, const std::string& value)
+    {
+        if (!node_)
+        {
+            return;
+        }
+        struct WriterGuard
+        {
+            std::atomic<std::thread::id>& slot;
+            explicit WriterGuard(std::atomic<std::thread::id>& target) : slot(target)
+            {
+                slot.store(std::this_thread::get_id(), std::memory_order_release);
+            }
+            ~WriterGuard()
+            {
+                slot.store(std::thread::id{}, std::memory_order_release);
+            }
+        } guard(version_param_writer_thread_);
+
+        const auto result = node_->set_parameter(rclcpp::Parameter(name, value));
+        if (!result.successful)
+        {
+            RCLCPP_WARN(
+                get_logger(),
+                "Failed to update ROS parameter '%s': %s",
+                name.c_str(), result.reason.c_str());
+        }
+    }
+
+    void MarvinHardware::declareVersionParameters()
+    {
+        sdk_version_ = std::to_string(OnGetSDKVersion());
+        controller_version_ = "unknown";
+
+        const auto ensure_version_param = [this](const std::string& name, const std::string& value) {
+            if (node_->has_parameter(name))
+            {
+                if (node_->get_parameter(name).get_type() != rclcpp::ParameterType::PARAMETER_STRING)
+                {
+                    try { node_->undeclare_parameter(name); } catch (...) {}
+                }
+                else
+                {
+                    publishVersionParameter(name, value);
+                    return;
+                }
+            }
+            if (!node_->has_parameter(name))
+            {
+                node_->declare_parameter<std::string>(
+                    name, value, rcl_interfaces::msg::ParameterDescriptor{}, true);
+            }
+        };
+
+        ensure_version_param("sdk_version", sdk_version_);
+        ensure_version_param("controller_version", controller_version_);
+    }
+
     hardware_interface::CallbackReturn MarvinHardware::on_init(
         const hardware_interface::HardwareComponentInterfaceParams& params)
     {
@@ -324,6 +387,7 @@ namespace marvin_ros2_control
 
         // 先把 hardware_parameters 的初始值灌入并声明成 ROS2 参数（便于后续动态修改）
         declare_node_parameters();
+        declareVersionParameters();
         tool_debug_log_.store(get_node_param("tool_debug_log", false));
 
         // FT state interfaces: kwr75_485 fills HI from COM2; when disabled, zero.
@@ -678,6 +742,18 @@ MarvinHardware::paramCallback(const std::vector<rclcpp::Parameter> & params)
     rcl_interfaces::msg::SetParametersResult result;
     result.successful = true;
 
+    for (const auto& param : params)
+    {
+        const std::string& pname = param.get_name();
+        if (isVersionParamName(pname) &&
+            version_param_writer_thread_.load(std::memory_order_acquire) != std::this_thread::get_id())
+        {
+            result.successful = false;
+            result.reason = pname + " is read-only";
+            return result;
+        }
+    }
+
     // Track if we need to apply configuration
     bool need_config_update = false;
     bool ctrl_mode_changed = false;
@@ -720,6 +796,10 @@ MarvinHardware::paramCallback(const std::vector<rclcpp::Parameter> & params)
     for (const auto & param : params) {
         const std::string& pname = param.get_name();
         if (isToolDynamicsParamName(pname))
+        {
+            continue;
+        }
+        if (isVersionParamName(pname))
         {
             continue;
         }
@@ -3789,28 +3869,33 @@ void MarvinHardware::applyRobotConfiguration(int mode, int drag_mode, int cart_t
         {
             RCLCPP_INFO(get_logger(), "Successfully connected to Marvin hardware (verified by frame updates)");
 
-            const long sdk_major = OnGetSDKVersion();
             char version_param[30] = "VERSION";
             long ctrl_version = 0;
-            if (OnGetIntPara(version_param, &ctrl_version) == 0)
+            if (OnGetIntPara(version_param, &ctrl_version) == 0 && ctrl_version > 0)
             {
+                controller_version_ = std::to_string(ctrl_version);
+                publishVersionParameter("controller_version", controller_version_);
                 RCLCPP_INFO(
                     get_logger(),
-                    "Marvin controller version: %ld (SDK major %ld, sub %ld)",
-                    ctrl_version, sdk_major, ctrl_version % 100);
+                    "Marvin versions: controller=%s, sdk=%s",
+                    controller_version_.c_str(), sdk_version_.c_str());
             }
             else
             {
+                controller_version_ = "unknown";
+                publishVersionParameter("controller_version", controller_version_);
                 RCLCPP_WARN(
                     get_logger(),
-                    "Failed to read Marvin controller VERSION parameter (SDK major %ld)",
-                    sdk_major);
+                    "Failed to read Marvin controller VERSION parameter (sdk=%s)",
+                    sdk_version_.c_str());
             }
         }
         else
         {
             RCLCPP_ERROR(get_logger(), "Failed to verify connection: No frame updates received from robot. Please check network connection and robot status.");
             hardware_connected_ = false;
+            controller_version_ = "unknown";
+            publishVersionParameter("controller_version", controller_version_);
             OnRelease();  // 释放连接
         }
 
@@ -3824,6 +3909,8 @@ void MarvinHardware::applyRobotConfiguration(int mode, int drag_mode, int cart_t
         OnRelease();
 
         hardware_connected_ = false;
+        controller_version_ = "unknown";
+        publishVersionParameter("controller_version", controller_version_);
         RCLCPP_INFO(get_logger(), "Disconnected from Marvin hardware");
     }
 
